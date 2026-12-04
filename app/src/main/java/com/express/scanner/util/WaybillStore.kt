@@ -37,4 +37,12 @@ object WaybillStore {
     }
 
     fun totalCount(): Int = _list.size
+
+    /** 清空所有运单 */
+    fun clear() {
+        _list.clear()
+    }
+
+    /** 是否全部已扫描 */
+    fun allScanned(): Boolean = _list.isNotEmpty() && _list.all { it.scanned }
 }

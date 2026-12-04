@@ -11,6 +11,7 @@ import com.express.scanner.adapter.WaybillAdapter
 import com.express.scanner.databinding.ActivityMainBinding
 import com.express.scanner.model.Waybill
 import com.express.scanner.util.WaybillExtractor
+import com.express.scanner.util.WaybillPersistence
 import com.express.scanner.util.WaybillStore
 
 class MainActivity : AppCompatActivity() {
@@ -20,9 +21,10 @@ class MainActivity : AppCompatActivity() {
 
     private val cameraLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        // 扫描结束后刷新列表（状态、计数可能有变化）
+    ) {
+        // 扫描结束后刷新列表并保存状态
         refreshList()
+        saveState()
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -39,13 +41,21 @@ class MainActivity : AppCompatActivity() {
         binding.rvList.adapter = adapter
 
         binding.btnExtract.setOnClickListener { extract() }
-        binding.btnClear.setOnClickListener {
-            binding.etInput.setText("")
-        }
+        binding.btnClear.setOnClickListener { clearAll() }
         binding.btnScan.setOnClickListener { checkCameraAndStart() }
 
-        // 恢复之前可能存留的数据
+        // 恢复上次未完成的运单列表
+        val restored = WaybillPersistence.load(this)
+        if (restored != null) {
+            WaybillStore.setAll(restored)
+        }
         refreshList()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // 退出/切后台时保存（未全部扫完才保留）
+        saveState()
     }
 
     private fun extract() {
@@ -53,10 +63,29 @@ class MainActivity : AppCompatActivity() {
         val waybills: List<Waybill> = WaybillExtractor.extract(text)
         WaybillStore.setAll(waybills)
         refreshList()
+        saveState()
         if (waybills.isEmpty()) {
             toast(R.string.empty_result)
         } else {
             toast(getString(R.string.result_count, waybills.size))
+        }
+    }
+
+    /** 清空：列表 + 持久化数据 */
+    private fun clearAll() {
+        binding.etInput.setText("")
+        WaybillStore.clear()
+        WaybillPersistence.clear(this)
+        refreshList()
+    }
+
+    /** 保存状态：全部已扫完 → 不保存（下次进入自动清空） */
+    private fun saveState() {
+        if (WaybillStore.allScanned()) {
+            // 全部扫完，退出后自动清空
+            WaybillPersistence.clear(this)
+        } else {
+            WaybillPersistence.save(this, WaybillStore.list)
         }
     }
 
