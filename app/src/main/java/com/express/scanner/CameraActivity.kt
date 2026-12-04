@@ -3,10 +3,13 @@ package com.express.scanner
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.util.Size
 import android.view.MotionEvent
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -16,9 +19,12 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import com.express.scanner.databinding.ActivityCameraBinding
+import com.express.scanner.model.Waybill
 import com.express.scanner.util.WaybillStore
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -55,6 +61,25 @@ class CameraActivity : AppCompatActivity() {
     private var camera: Camera? = null
     /** 当前画质档位索引（SharedPreferences 持久化，默认 1080P） */
     private var levelIndex = 1
+
+    /**
+     * 帧间追踪的条码。
+     * 手持移动时 ML Kit 会间歇性漏检，若每帧直接清空高亮框就会闪烁；
+     * 这里让条目在未检测到后仍保持一小段时间，并对框位置做平滑，避免跳动。
+     */
+    private class Tracked(val rawValue: String) {
+        var box: RectF = RectF()
+        var waybill: Waybill? = null
+        var lastSeen: Long = 0L
+    }
+
+    private val tracked = LinkedHashMap<String, Tracked>()
+    /** 未检测到时仍保持高亮的时长（毫秒） */
+    private val holdMs = 450L
+    /** 框位置平滑系数（0~1，越小越平滑、越滞后） */
+    private val smoothAlpha = 0.5f
+    /** 是否已提示过实际分析分辨率（每次切换档位后重置） */
+    private var reportedAnalysisSize = false
 
     // 全格式识别：覆盖快递面单所有码制（CODE_128 / PDF417 / QR / EAN_13 / UPC_A / ITF 等）
     private val scanner = BarcodeScanning.getClient(
@@ -144,10 +169,20 @@ class CameraActivity : AppCompatActivity() {
         }
         // 按档位设定分析帧分辨率：远距离小条码需要更多像素才能被解出
         // KEEP_ONLY_LATEST：分析慢时丢弃旧帧，宁可少分析几帧也要保证每帧清晰
-        // （设备不支持该档位时 CameraX 自动回退到最接近的可用分辨率）
+        // 设备不支持该档位时回退到最接近的可用分辨率（实际值见首帧提示）
         val level = resolutionLevels[levelIndex]
+        reportedAnalysisSize = false
         imageAnalysis = ImageAnalysis.Builder()
-            .setTargetResolution(android.util.Size(level.width, level.height))
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(level.width, level.height),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
+                    )
+                    .build()
+            )
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { it.setAnalyzer(analysisExecutor, ::analyzeImage) }
@@ -174,6 +209,33 @@ class CameraActivity : AppCompatActivity() {
         Toast.makeText(this, "识别画质：${level.label}", Toast.LENGTH_SHORT).show()
         bindUseCases()
     }
+
+    /** 若实际分析分辨率与所选档位不符（设备不支持），提示一次以便判断效果 */
+    private fun reportActualAnalysisSize(actualW: Int, actualH: Int) {
+        val level = resolutionLevels[levelIndex]
+        val matches = (actualW == level.width && actualH == level.height) ||
+            (actualW == level.height && actualH == level.width)
+        if (matches) return
+        runOnUiThread {
+            if (destroyed) return@runOnUiThread
+            Toast.makeText(
+                this,
+                "设备未支持 ${level.label}，实际分析 ${actualW}×${actualH}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    /** 框位置线性插值，平滑帧间抖动 */
+    private fun lerp(a: RectF, b: RectF, t: Float): RectF = RectF(
+        a.left + (b.left - a.left) * t,
+        a.top + (b.top - a.top) * t,
+        a.right + (b.right - a.right) * t,
+        a.bottom + (b.bottom - a.bottom) * t
+    )
+
+    private fun rectOf(f: RectF): Rect =
+        Rect(f.left.toInt(), f.top.toInt(), f.right.toInt(), f.bottom.toInt())
 
     /** 点击屏幕对焦到指定点 */
     private fun focusAt(x: Float, y: Float) {
@@ -206,6 +268,12 @@ class CameraActivity : AppCompatActivity() {
             proxy.close()
             return
         }
+        // 首帧：若设备未支持所选档位，提示实际分析分辨率
+        if (!reportedAnalysisSize) {
+            reportedAnalysisSize = true
+            reportActualAnalysisSize(proxy.width, proxy.height)
+        }
+
         val rotation = proxy.imageInfo.rotationDegrees
         // 尺寸必须在 close 之前取出：90/270 时宽高互换
         val swap = rotation == 90 || rotation == 270
@@ -233,21 +301,30 @@ class CameraActivity : AppCompatActivity() {
 
     /** 把识别到的条码转换成 OverlayView 的 Target 并刷新（图像尺寸已按旋转处理） */
     private fun renderTargets(barcodes: List<Barcode>, imgW: Int, imgH: Int) {
-        val targets = barcodes.mapNotNull { b ->
-            val raw = b.rawValue ?: return@mapNotNull null
-            val box = b.boundingBox ?: return@mapNotNull null
-            OverlayView.Target(box, raw, WaybillStore.findByRaw(raw))
+        val now = System.currentTimeMillis()
+
+        // 更新帧间追踪条目：位置平滑 + 记录最近一次检测时间
+        for (b in barcodes) {
+            val raw = b.rawValue ?: continue
+            val box = b.boundingBox ?: continue
+            val t = tracked.getOrPut(raw) { Tracked(raw) }
+            val next = RectF(box)
+            t.box = if (t.lastSeen == 0L) next else lerp(t.box, next, smoothAlpha)
+            t.waybill = WaybillStore.findByRaw(raw)
+            t.lastSeen = now
         }
+        // 超时未再检测到的条目才移除（避免手持移动时高亮框闪烁）
+        tracked.filterValues { now - it.lastSeen > holdMs }.keys.forEach { tracked.remove(it) }
 
         var needUpdateProgress = false
         val newlyFound = mutableSetOf<String>()
         // 识别到但不在列表里的运单号（仅形似运单号的才提示，忽略货架上其他包裹的随机码）
         val unmatched = linkedSetOf<String>()
-
-        for (t in targets) {
-            val w = t.waybill
+        for (b in barcodes) {
+            val raw = b.rawValue ?: continue
+            val w = WaybillStore.findByRaw(raw)
             if (w == null) {
-                if (looksLikeWaybill(t.rawValue)) unmatched.add(t.rawValue)
+                if (looksLikeWaybill(raw)) unmatched.add(raw)
                 continue
             }
             if (!w.scanned) {
@@ -257,6 +334,10 @@ class CameraActivity : AppCompatActivity() {
             }
         }
 
+        val targets = tracked.values.map {
+            OverlayView.Target(rectOf(it.box), it.rawValue, it.waybill)
+        }
+
         runOnUiThread {
             if (destroyed) return@runOnUiThread
             binding.overlay.setImageSize(imgW, imgH)
@@ -264,7 +345,6 @@ class CameraActivity : AppCompatActivity() {
             if (needUpdateProgress) updateProgress()
             showDiag(targets)
 
-            val now = System.currentTimeMillis()
             when {
                 newlyFound.isNotEmpty() -> {
                     vibrate()
