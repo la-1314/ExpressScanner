@@ -33,9 +33,19 @@ import java.util.concurrent.TimeUnit
  * 持续识别画面中所有条形码，命中待找运单的条码在画面中实时高亮（绿色框 + 运单号气泡）。
  * 找到的运单自动标记为「已扫描」，回到主界面可看到进度。
  *
+ * 识别画质档位：摄像头停留时间长时可用高档位（分析慢但帧更清晰）。
  * 关键约束：每帧分析完成后必须 close(ImageProxy)，否则 CameraX 不再送新帧。
  */
 class CameraActivity : AppCompatActivity() {
+
+    /** 识别画质档位：分辨率越高小条码越易识别，但每帧分析更慢（丢帧更多） */
+    private data class ResolutionLevel(val label: String, val width: Int, val height: Int)
+
+    private val resolutionLevels = listOf(
+        ResolutionLevel("720P", 1280, 720),
+        ResolutionLevel("1080P", 1920, 1080),
+        ResolutionLevel("4K", 3840, 2160)
+    )
 
     private lateinit var binding: ActivityCameraBinding
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -43,6 +53,8 @@ class CameraActivity : AppCompatActivity() {
     private var imageAnalysis: ImageAnalysis? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
+    /** 当前画质档位索引（SharedPreferences 持久化，默认 1080P） */
+    private var levelIndex = 1
 
     // 全格式识别：覆盖快递面单所有码制（CODE_128 / PDF417 / QR / EAN_13 / UPC_A / ITF 等）
     private val scanner = BarcodeScanning.getClient(
@@ -83,6 +95,13 @@ class CameraActivity : AppCompatActivity() {
 
         binding.btnBack.setOnClickListener { finish() }
         binding.btnFlash.setOnClickListener { toggleTorch() }
+        binding.btnResolution.setOnClickListener { cycleResolutionLevel() }
+
+        // 恢复上次选择的画质档位
+        levelIndex = getSharedPreferences("camera_settings", MODE_PRIVATE)
+            .getInt("analysis_resolution_index", 1)
+            .coerceIn(0, resolutionLevels.size - 1)
+        binding.btnResolution.text = resolutionLevels[levelIndex].label
 
         // 点击预览触发对焦（面单条码小、距离近，自动对焦常对到背景上）
         binding.preview.setOnTouchListener { v, ev ->
@@ -123,10 +142,12 @@ class CameraActivity : AppCompatActivity() {
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(binding.preview.surfaceProvider)
         }
-        // 高分辨率分析帧：远距离小条码在低分辨率帧里像素太少，ML Kit 解不出
+        // 按档位设定分析帧分辨率：远距离小条码需要更多像素才能被解出
         // KEEP_ONLY_LATEST：分析慢时丢弃旧帧，宁可少分析几帧也要保证每帧清晰
+        // （设备不支持该档位时 CameraX 自动回退到最接近的可用分辨率）
+        val level = resolutionLevels[levelIndex]
         imageAnalysis = ImageAnalysis.Builder()
-            .setTargetResolution(android.util.Size(1920, 1080))
+            .setTargetResolution(android.util.Size(level.width, level.height))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { it.setAnalyzer(analysisExecutor, ::analyzeImage) }
@@ -135,10 +156,23 @@ class CameraActivity : AppCompatActivity() {
             camera = provider.bindToLifecycle(
                 this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageAnalysis
             )
+            // 重绑后闪光灯会复位，需要恢复
+            if (torchOn) camera?.cameraControl?.enableTorch(true)
         } catch (e: Exception) {
             Toast.makeText(this, "摄像头启动失败: ${e.message}", Toast.LENGTH_LONG).show()
             finish()
         }
+    }
+
+    /** 切换识别画质档位：720P → 1080P → 4K 循环，立即重绑摄像头生效 */
+    private fun cycleResolutionLevel() {
+        levelIndex = (levelIndex + 1) % resolutionLevels.size
+        getSharedPreferences("camera_settings", MODE_PRIVATE)
+            .edit().putInt("analysis_resolution_index", levelIndex).apply()
+        val level = resolutionLevels[levelIndex]
+        binding.btnResolution.text = level.label
+        Toast.makeText(this, "识别画质：${level.label}", Toast.LENGTH_SHORT).show()
+        bindUseCases()
     }
 
     /** 点击屏幕对焦到指定点 */
