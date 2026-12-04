@@ -30,5 +30,11 @@ object WaybillStore {
         return target
     }
 
+    /** 更新取件码 */
+    fun updatePickupCode(number: String, code: String?) {
+        _list.firstOrNull { WaybillExtractor.matches(number, it.number) }
+            ?.pickupCode = code
+    }
+
     fun totalCount(): Int = _list.size
 }

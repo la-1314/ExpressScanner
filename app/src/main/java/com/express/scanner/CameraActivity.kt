@@ -56,6 +56,8 @@ class CameraActivity : AppCompatActivity() {
 
     /** 已触发过震动的运单号，避免同一运单反复震动 */
     private val vibrated = mutableSetOf<String>()
+    /** 闪光灯开关状态 */
+    private var torchOn = false
     private var lastToast: String? = null
     private var lastUnmatchedToastAt = 0L
     private var startedAt = 0L
@@ -80,6 +82,7 @@ class CameraActivity : AppCompatActivity() {
         }
 
         binding.btnBack.setOnClickListener { finish() }
+        binding.btnFlash.setOnClickListener { toggleTorch() }
 
         // 点击预览触发对焦（面单条码小、距离近，自动对焦常对到背景上）
         binding.preview.setOnTouchListener { v, ev ->
@@ -144,6 +147,16 @@ class CameraActivity : AppCompatActivity() {
             .setAutoCancelDuration(3, TimeUnit.SECONDS)
             .build()
         cam.cameraControl.startFocusAndMetering(action)
+    }
+
+    /** 切换闪光灯开关（暗光环境辅助识别） */
+    private fun toggleTorch() {
+        val cam = camera ?: return
+        torchOn = !torchOn
+        cam.cameraControl.enableTorch(torchOn)
+        binding.btnFlash.setImageResource(
+            if (torchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off
+        )
     }
 
     @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
