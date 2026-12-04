@@ -123,8 +123,10 @@ class CameraActivity : AppCompatActivity() {
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(binding.preview.surfaceProvider)
         }
-        // 默认分辨率 + KEEP_ONLY_LATEST，保证分析跟得上帧率
+        // 高分辨率分析帧：远距离小条码在低分辨率帧里像素太少，ML Kit 解不出
+        // KEEP_ONLY_LATEST：分析慢时丢弃旧帧，宁可少分析几帧也要保证每帧清晰
         imageAnalysis = ImageAnalysis.Builder()
+            .setTargetResolution(android.util.Size(1920, 1080))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { it.setAnalyzer(analysisExecutor, ::analyzeImage) }
